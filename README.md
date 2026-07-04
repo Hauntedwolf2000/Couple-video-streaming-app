@@ -96,6 +96,38 @@ client/
       ChatPanel.jsx
 ```
 
+## Fixes in this version
+
+- **Camera sometimes not showing (for either side):** the WebRTC connection
+  used to get built the instant a peer joined, which could race ahead of the
+  (async, permission-prompt-gated) webcam grab — so the very first offer
+  sometimes carried no video track, and adding it later via renegotiation is
+  exactly the kind of thing that flakes across browsers. The connection now
+  waits briefly for the webcam (or gives up after 4s and proceeds without it)
+  before building the peer, so the first offer/answer already has the right
+  tracks.
+- **Host rejoining a room couldn't upload:** joining a room always made you a
+  guest, even if you were the original host reconnecting. The host now gets a
+  private token when they create a room (kept in `localStorage`), and
+  rejoining with the same code + token restores host privileges — and the
+  upload button.
+- **"Video capture/playback not available" appearing intermittently:**
+  capture was triggered on `loadedmetadata`, which can fire before the
+  browser actually has a decodable frame. It now waits for `loadeddata`,
+  which is much more reliable, and camera errors vs. playback errors are now
+  reported separately instead of overwriting each other.
+- **Second video not streaming to the partner:** re-uploading a file (or
+  starting a second movie) created a brand new captured stream without ever
+  removing the old one from the connection, which could leave the peer
+  connection in an inconsistent state. The old stream is now explicitly
+  removed before the new one is added. There's also a manual **"Reconnect
+  stream"** button for the host as a one-click recovery if a stream ever
+  does get stuck.
+- **Security hardening:** `helmet` security headers, CORS restricted via
+  `CLIENT_ORIGIN` env var (was wide open), room codes and chat messages are
+  validated/length-capped server-side, and basic rate limiting on room
+  creation/joining/chat to prevent abuse. See `server/.env.example`.
+
 ## Notes & known limits
 
 - Rooms are capped at 2 people (host + partner) — this is a couple's app,

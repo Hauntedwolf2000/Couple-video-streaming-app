@@ -2,17 +2,28 @@ import { useEffect, useRef, useState, useCallback } from "react";
 import Peer from "simple-peer";
 import { socket } from "../socket";
 
+const WEBCAM_WAIT_TIMEOUT_MS = 4000; // don't block the connection forever if permissions stall
+
 /**
  * Manages the single P2P WebRTC connection for a room.
- * Handles: signaling handshake, local webcam publishing, receiving a tagged
- * remote "movie" stream and a tagged remote "webcam" stream, a lightweight
- * data-channel for playback control + chat.
+ *
+ * Key design choice: we do NOT create the RTCPeerConnection the instant a
+ * peer joins. Camera/mic permission prompts are asynchronous and can easily
+ * take longer than the signaling handshake, so if we build the offer before
+ * the webcam stream is ready, the initial connection carries no video track,
+ * and simple-peer's renegotiation-on-addStream path is exactly the kind of
+ * thing that flakes across browsers ("camera sometimes not visible").
+ * Instead we wait (briefly) for the webcam, or time out and proceed without
+ * it, and only then build the peer — so the very first offer/answer already
+ * contains the right tracks.
  */
-export function usePeerConnection({ code, isHost, localWebcamStream }) {
+export function usePeerConnection({ code, isHost, localWebcamStream, webcamRequested }) {
   const peerRef = useRef(null);
-  const pendingLocalStreamsRef = useRef([]); // streams queued before peer exists
   const streamBufferRef = useRef({}); // streamId -> MediaStream (waiting for role tag)
   const roleBufferRef = useRef({}); // streamId -> role (waiting for stream)
+  const pendingSignalsRef = useRef([]); // signals received before we were ready to build a peer
+  const pendingRoleRef = useRef(null); // "initiator" | "answerer" | null, queued until webcam settles
+  const currentMovieStreamRef = useRef(null); // so we can remove it before adding a replacement
 
   const [connected, setConnected] = useState(false);
   const [remoteWebcamStream, setRemoteWebcamStream] = useState(null);
@@ -31,29 +42,11 @@ export function usePeerConnection({ code, isHost, localWebcamStream }) {
     delete roleBufferRef.current[streamId];
   }, []);
 
-  const createPeer = useCallback(
-    (initiator) => {
-      if (peerRef.current) return peerRef.current;
+  const wireUpPeer = useCallback(
+    (peer) => {
+      peer.on("signal", (data) => socket.emit("signal", { code, data }));
 
-      const peer = new Peer({
-        initiator,
-        trickle: true,
-        streams: localWebcamStream ? [localWebcamStream] : [],
-      });
-
-      peer.on("signal", (data) => {
-        socket.emit("signal", { code, data });
-      });
-
-      peer.on("connect", () => {
-        setConnected(true);
-        // flush any streams queued before the connection was ready (e.g. the movie)
-        pendingLocalStreamsRef.current.forEach(({ stream, role }) => {
-          peer.addStream(stream);
-          peer.send(JSON.stringify({ type: "stream-role", streamId: stream.id, role }));
-        });
-        pendingLocalStreamsRef.current = [];
-      });
+      peer.on("connect", () => setConnected(true));
 
       peer.on("stream", (stream) => {
         streamBufferRef.current[stream.id] = stream;
@@ -82,34 +75,72 @@ export function usePeerConnection({ code, isHost, localWebcamStream }) {
         setConnected(false);
         setRemoteMovieStream(null);
         setRemoteWebcamStream(null);
+        currentMovieStreamRef.current = null;
         peerRef.current = null;
       });
 
-      peer.on("error", (err) => {
-        console.error("Peer error:", err.message);
-      });
+      peer.on("error", (err) => console.error("Peer error:", err?.message || err));
+    },
+    [code, resolveBuffered]
+  );
 
+  const buildPeer = useCallback(
+    (initiator) => {
+      if (peerRef.current) return peerRef.current;
+      const streams = localWebcamStream ? [localWebcamStream] : [];
+      const peer = new Peer({ initiator, trickle: true, streams });
+      wireUpPeer(peer);
       peerRef.current = peer;
+
+      if (pendingSignalsRef.current.length) {
+        pendingSignalsRef.current.forEach((data) => peer.signal(data));
+        pendingSignalsRef.current = [];
+      }
       return peer;
     },
-    [code, localWebcamStream, resolveBuffered]
+    [localWebcamStream, wireUpPeer]
   );
 
   useEffect(() => {
+    if (!pendingRoleRef.current) return;
+    if (localWebcamStream === undefined && webcamRequested) return; // still waiting
+    const role = pendingRoleRef.current;
+    pendingRoleRef.current = null;
+    buildPeer(role === "initiator");
+  }, [localWebcamStream, webcamRequested, buildPeer]);
+
+  useEffect(() => {
+    function readyOrQueue(role) {
+      if (peerRef.current) return;
+      const webcamSettled = !webcamRequested || localWebcamStream !== undefined;
+      if (webcamSettled) {
+        buildPeer(role === "initiator");
+      } else {
+        pendingRoleRef.current = role;
+      }
+    }
+
     function onPeerJoined() {
       setPeerPresent(true);
-      createPeer(true); // we were already in the room -> we initiate
+      readyOrQueue("initiator");
     }
     function onSignal({ data }) {
       setPeerPresent(true);
-      const peer = peerRef.current || createPeer(false);
-      peer.signal(data);
+      if (peerRef.current) {
+        peerRef.current.signal(data);
+      } else {
+        pendingSignalsRef.current.push(data);
+        readyOrQueue("answerer");
+      }
     }
     function onPeerLeft() {
       setPeerPresent(false);
       setConnected(false);
       setRemoteMovieStream(null);
       setRemoteWebcamStream(null);
+      currentMovieStreamRef.current = null;
+      pendingSignalsRef.current = [];
+      pendingRoleRef.current = null;
       if (peerRef.current) {
         peerRef.current.destroy();
         peerRef.current = null;
@@ -125,7 +156,19 @@ export function usePeerConnection({ code, isHost, localWebcamStream }) {
       socket.off("signal", onSignal);
       socket.off("peer-left", onPeerLeft);
     };
-  }, [createPeer]);
+  }, [buildPeer, localWebcamStream, webcamRequested]);
+
+  useEffect(() => {
+    if (!webcamRequested || localWebcamStream !== undefined) return;
+    const t = setTimeout(() => {
+      if (pendingRoleRef.current) {
+        const role = pendingRoleRef.current;
+        pendingRoleRef.current = null;
+        buildPeer(role === "initiator");
+      }
+    }, WEBCAM_WAIT_TIMEOUT_MS);
+    return () => clearTimeout(t);
+  }, [webcamRequested, localWebcamStream, buildPeer]);
 
   useEffect(() => {
     return () => {
@@ -134,35 +177,54 @@ export function usePeerConnection({ code, isHost, localWebcamStream }) {
     };
   }, []);
 
-  const publishStream = useCallback((stream, role) => {
+  useEffect(() => {
     const peer = peerRef.current;
-    if (peer && peer.connected) {
+    if (!peer || !localWebcamStream) return;
+    const alreadyHasIt = peer.streams?.some((s) => s.id === localWebcamStream.id);
+    if (alreadyHasIt) return;
+    const publish = () => {
+      peer.addStream(localWebcamStream);
+      peer.send(JSON.stringify({ type: "stream-role", streamId: localWebcamStream.id, role: "webcam" }));
+    };
+    if (peer.connected) publish();
+    else peer.once("connect", publish);
+  }, [localWebcamStream]);
+
+  /** Publish (or replace) the movie stream. Safe to call multiple times, e.g. on re-upload. */
+  const publishMovieStream = useCallback((stream) => {
+    const peer = peerRef.current;
+    if (!peer) return;
+
+    const doPublish = () => {
+      if (currentMovieStreamRef.current && currentMovieStreamRef.current.id !== stream.id) {
+        try {
+          peer.removeStream(currentMovieStreamRef.current);
+        } catch {
+          // stream may already be gone; safe to ignore
+        }
+      }
+      currentMovieStreamRef.current = stream;
       peer.addStream(stream);
-      peer.send(JSON.stringify({ type: "stream-role", streamId: stream.id, role }));
-    } else {
-      pendingLocalStreamsRef.current.push({ stream, role });
-    }
+      peer.send(JSON.stringify({ type: "stream-role", streamId: stream.id, role: "movie" }));
+    };
+
+    if (peer.connected) doPublish();
+    else peer.once("connect", doPublish);
   }, []);
 
   const sendControl = useCallback((action, time) => {
     const peer = peerRef.current;
-    if (peer && peer.connected) {
-      peer.send(JSON.stringify({ type: "control", action, time }));
-    }
+    if (peer && peer.connected) peer.send(JSON.stringify({ type: "control", action, time }));
   }, []);
 
   const sendMovieMeta = useCallback((meta) => {
     const peer = peerRef.current;
-    if (peer && peer.connected) {
-      peer.send(JSON.stringify({ type: "movie-meta", meta }));
-    }
+    if (peer && peer.connected) peer.send(JSON.stringify({ type: "movie-meta", meta }));
   }, []);
 
   const sendChat = useCallback((text) => {
     const peer = peerRef.current;
-    if (peer && peer.connected) {
-      peer.send(JSON.stringify({ type: "chat", text }));
-    }
+    if (peer && peer.connected) peer.send(JSON.stringify({ type: "chat", text }));
     setChatLog((log) => [...log, { text, mine: true }]);
   }, []);
 
@@ -173,7 +235,7 @@ export function usePeerConnection({ code, isHost, localWebcamStream }) {
     remoteMovieStream,
     lastControl,
     chatLog,
-    publishStream,
+    publishMovieStream,
     sendControl,
     sendMovieMeta,
     sendChat,

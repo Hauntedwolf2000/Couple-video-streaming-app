@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { socket } from "../socket";
+import { getHostToken, saveHostToken } from "../roomToken";
 
 export default function Home({ onEnter, initialCode }) {
   const [joinCode, setJoinCode] = useState(initialCode || "");
@@ -18,21 +19,34 @@ export default function Home({ onEnter, initialCode }) {
     ensureConnected(() => {
       socket.emit("create-room", null, (res) => {
         setBusy(false);
-        if (res.ok) onEnter({ code: res.code, isHost: true });
+        if (res.ok) {
+          saveHostToken(res.code, res.hostToken);
+          onEnter({ code: res.code, isHost: true });
+        } else {
+          setError(res.error || "Couldn't create a room. Try again.");
+        }
       });
     });
   }
 
   function joinRoom(e) {
     e.preventDefault();
-    if (!joinCode.trim()) return;
+    const code = joinCode.trim().toUpperCase();
+    if (!code) return;
     setBusy(true);
     setError("");
     ensureConnected(() => {
-      socket.emit("join-room", joinCode.trim(), (res) => {
+      // If this browser originally created this room, send its token along so
+      // the server can hand host privileges (and the upload button) back.
+      const token = getHostToken(code);
+      socket.emit("join-room", { code, token }, (res) => {
         setBusy(false);
-        if (res.ok) onEnter({ code: res.code, isHost: false });
-        else setError(res.error);
+        if (res.ok) {
+          if (res.isHost && res.hostToken) saveHostToken(res.code, res.hostToken);
+          onEnter({ code: res.code, isHost: res.isHost });
+        } else {
+          setError(res.error);
+        }
       });
     });
   }
